@@ -263,6 +263,20 @@ CATEGORY_GROUP_MAP = {
     "Others / Unclear": "Unclear / Unclassified"
 }
 
+MIN_REVIEWS_FOR_RANKING = 5  # % view only: combinations below this aren't ranked
+
+CATEGORY_GROUP_DESCRIPTIONS = {
+    "Connectivity": "WiFi, wireless, network, and Bluetooth pairing or connection problems",
+    "Cost & Consumables": "Ink, cartridge, and toner price, cost, or refill complaints",
+    "Print Performance": "Print quality (blurry, faded, color) and printing speed",
+    "Reliability": "Paper jams, crashes, freezes, and other hardware failures",
+    "Setup & Functionality": "Installation, drivers, app, software, and firmware issues",
+    "Support & Service": "Customer support, warranty, and replacement experience",
+    "No Specific Issue": "Feedback with no specific technical complaint",
+    "Unclear / Unclassified": "Reviews too short, vague, or garbled to classify with confidence",
+    "Other": "Older labels that don't map to any category above"
+}
+
 CHAT_STOPWORDS = {
     "the", "a", "an", "is", "are", "was", "were", "what", "why", "how",
     "does", "do", "did", "with", "for", "and", "or", "of", "in", "on",
@@ -272,6 +286,12 @@ CHAT_STOPWORDS = {
     "would", "should", "tell", "me", "you", "please", "there", "any"
 }
 
+SUGGESTED_QUESTIONS = {
+    "What do customers complain about most?",
+    "What are the main issues with printer setup?",
+    "What do customers like most about these printers?",
+    "Are there problems with WiFi or connectivity?",
+}
 # -------------------------------------------------------------------
 # Data Fetching Helpers & Cleaning
 # -------------------------------------------------------------------
@@ -403,6 +423,48 @@ def ollama_generate(prompt, timeout=180):
         st.session_state["last_ollama_error"] = f"Unexpected error calling Ollama: {e}"
         return None
 
+def ollama_stream(prompt):
+    """Yields Ollama's answer piece by piece so the chat can show it as it's written."""
+    st.session_state["last_ollama_error"] = None
+    try:
+        with requests.post(
+            f"{OLLAMA_BASE_URL}/api/generate",
+            json={
+                "model": OLLAMA_MODEL,
+                "prompt": prompt,
+                "stream": True,
+                "keep_alive": "30m",  # keep phi3 loaded between questions
+                "options": {"temperature": 0.3, "num_predict": 300, "num_ctx": 2048},
+            },
+            stream=True,
+            timeout=(5, 120),  # 5s to connect, then up to 120s between chunks
+        ) as response:
+            if response.status_code != 200:
+                st.session_state["last_ollama_error"] = (
+                    f"Ollama responded with HTTP {response.status_code}. If the model isn't pulled yet, "
+                    f"try `ollama pull {OLLAMA_MODEL}`."
+                )
+                return
+            for line in response.iter_lines():
+                if not line:
+                    continue
+                chunk = json.loads(line)
+                piece = chunk.get("response", "")
+                if piece:
+                    yield piece
+                if chunk.get("done"):
+                    break
+    except requests.exceptions.ConnectionError:
+        st.session_state["last_ollama_error"] = (
+            f"Couldn't connect to Ollama at {OLLAMA_BASE_URL}. Make sure it's running (`ollama serve`)."
+        )
+    except requests.exceptions.Timeout:
+        st.session_state["last_ollama_error"] = (
+            "Ollama took too long to start answering. Close heavy apps to free memory and try again."
+        )
+    except Exception as e:
+        st.session_state["last_ollama_error"] = f"Unexpected error calling Ollama: {e}"
+
 
 def ollama_failure_message(action_hint="Start it locally with `ollama run phi3`, then click **🔄 Regenerate AI Insights** below (this result may be cached from before Ollama was ready)."):
     err = st.session_state.get("last_ollama_error")
@@ -520,20 +582,25 @@ def summarize_aggregate_context(df):
     return " ".join(parts)
 
 
-def build_chat_prompt(query, matched_df, aggregate_context, model_scope):
+def build_chat_prompt(query, matched_df, aggregate_context, model_scope, history_text=""):
     if not matched_df.empty:
         excerpt_lines = []
         for _, row in matched_df.iterrows():
             model = row.get("model_name", "Unknown model")
             sentiment = row.get("sentiment", "Unknown")
-            body = str(row.get("review_body", ""))[:280]
+            body = str(row.get("review_body", ""))[:200]
             excerpt_lines.append(f"- [{sentiment} | {model}] {body}")
         excerpts_block = "\n".join(excerpt_lines)
     else:
         excerpts_block = "(No individual reviews matched this question directly.)"
 
-    return f"""You are a helpful analyst answering questions about real printer customer reviews for the model scope: {model_scope}.
+    history_block = (
+        f"\nRecent conversation (only for understanding follow-up questions):\n{history_text}\n"
+        if history_text else ""
+    )
 
+    return f"""You are a helpful analyst answering questions about real printer customer reviews for the model scope: {model_scope}.
+{history_block}
 User question: {query}
 
 Relevant review excerpts:
@@ -541,27 +608,30 @@ Relevant review excerpts:
 
 Aggregate context for this scope: {aggregate_context}
 
-Answer the question directly in 3-5 sentences, grounded ONLY in the excerpts and aggregate context above. If the excerpts don't clearly address the question, say so honestly and offer the closest relevant insight from the aggregate context instead. Do not invent specifics, numbers, or quotes that aren't present above."""
+Answer the question directly in 3-4 sentences, grounded ONLY in the excerpts and aggregate context above. If the excerpts don't clearly address the question, say so honestly and offer the closest relevant insight from the aggregate context instead. Do not invent specifics, numbers, or quotes that aren't present above."""
 
 
-def answer_review_question(query, reviews_df, model_scope):
-    matched, terms = search_relevant_reviews(query, reviews_df)
+def build_history_text(chat_history, max_turns=2, max_chars=300):
+    """Last couple of exchanges as plain text so follow-up questions make sense."""
+    turns = [m for m in chat_history[1:] if m.get("content")]  # skip the welcome message
+    recent = turns[-(max_turns * 2):]
+    lines = []
+    for m in recent:
+        who = "User" if m["role"] == "user" else "Assistant"
+        lines.append(f"{who}: {m['content'][:max_chars]}")
+    return "\n".join(lines)
+
+
+def prepare_chat_request(query, reviews_df, model_scope, history_text="", previous_question=""):
+    """Finds relevant reviews and builds the prompt. Short follow-ups borrow the previous question for searching."""
+    retrieval_query = query
+    if previous_question and len(query.split()) <= 6:
+        retrieval_query = f"{previous_question} {query}"
+
+    matched, _terms = search_relevant_reviews(retrieval_query, reviews_df, max_results=5)
     aggregate_context = summarize_aggregate_context(reviews_df)
-    prompt = build_chat_prompt(query, matched, aggregate_context, model_scope)
-    answer = ollama_generate(prompt, timeout=45)
-
-    if answer is None:
-        err = st.session_state.get(
-            "last_ollama_error",
-            "Ollama isn't running or didn't respond."
-        )
-        answer = (
-            f"⚠️ **{err}**\n\n"
-            f"Once it's running, ask again. In the meantime, here's what the raw data shows: "
-            f"{aggregate_context}"
-        )
-
-    return answer, matched
+    prompt = build_chat_prompt(query, matched, aggregate_context, model_scope, history_text)
+    return prompt, matched, aggregate_context
 
 
 @st.dialog("Review Details Drill-Down", width="large")
@@ -751,6 +821,19 @@ def load_scraper_products():
 def save_scraper_products(products_dict):
     with open(PRODUCTS_FILE_PATH, "w", encoding="utf-8") as f:
         json.dump(products_dict, f, indent=2, ensure_ascii=False)
+
+def normalize_name(name):
+    """Lowercase and drop spaces/punctuation so 'HP Smart-Tank 580' and 'hp smart tank 580' compare equal."""
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+def normalize_url(url):
+    """Compare the same product page as equal even if the link format differs."""
+    url = str(url).strip()
+    asin = re.search(r"/(?:product-reviews|dp)/([A-Za-z0-9]{10})", url)
+    if asin:
+        return "asin:" + asin.group(1).upper()
+    return url.lower().split("#")[0].rstrip("/")
 
 
 def launch_scraper_script(script_name, model_name=None):
@@ -1099,30 +1182,97 @@ with tab_dashboard:
     c_left, c_right = st.columns([6, 4])
 
     with c_left:
-                st.subheader("🔥 Top Issues by Product & Category" if selected_model == "All Models" else f"🔥 Issue Breakdown — {selected_model}")
-                if not filtered_reviews.empty and "category" in filtered_reviews.columns:
-                    df_heat = filtered_reviews.copy()
-                    #df_heat = df_heat[~df_heat["category"].isin(["General / No Issue", "Others / Unclear"])]
-                    df_heat["category_group"] = df_heat["category"].map(CATEGORY_GROUP_MAP).fillna("Other")
+        st.subheader("🔥 Where the Negative Reviews Are")
+        if not filtered_reviews.empty and "category" in filtered_reviews.columns:
+            df_issue = filtered_reviews.copy()
+            df_issue["category_group"] = df_issue["category"].map(CATEGORY_GROUP_MAP).fillna("Other")
+            neg_issue = df_issue[df_issue["sentiment"].str.contains("Negative", na=False)]
+            total_neg = len(neg_issue)
 
+            if total_neg == 0:
+                st.info("No negative reviews for this selection.")
+            else:
+                view_mode = st.radio(
+                    "Show",
+                    ["Number of negative reviews", "% negative within each category"],
+                    horizontal=True,
+                    key="issue_view_mode",
+                )
+                fig_bar = None
+                caption_text = ""
+
+                if view_mode == "Number of negative reviews":
+                    if selected_model == "All Models":
+                        counts = neg_issue.groupby(["category_group", "model_name"]).size().reset_index(name="negative")
+                        totals = counts.groupby("category_group")["negative"].sum().sort_values(ascending=True)
+                        order = totals.index.tolist()
+                        fig_bar = px.bar(
+                            counts, x="negative", y="category_group", color="model_name", orientation="h",
+                            category_orders={"category_group": order},
+                            labels={"negative": "Negative reviews", "category_group": "", "model_name": "Model"},
+                            color_discrete_sequence=px.colors.qualitative.Safe,
+                        )
+                        for grp, tot in totals.items():
+                            fig_bar.add_annotation(
+                                x=tot, y=grp, text=f"<b>{int(tot)}</b>",
+                                showarrow=False, xanchor="left", xshift=6
+                            )
+                        fig_bar.update_layout(
+                            xaxis=dict(range=[0, totals.max() * 1.15]),
+                            legend=dict(orientation="h", y=-0.25, title_text=""),
+                            height=max(320, 60 * len(order) + 120),
+                        )
+                        caption_text = (
+                            f"Bars add up to all {total_neg} negative reviews. Each bar is an issue category, "
+                            "split by printer model. Pick a model above to see just that printer."
+                        )
+                    else:
+                        by_group = pd.DataFrame({
+                            "total": df_issue.groupby("category_group").size(),
+                            "negative": neg_issue.groupby("category_group").size(),
+                        }).fillna(0).reset_index()
+                        by_group["pct"] = (by_group["negative"] / by_group["total"] * 100).round(0)
+                        by_group = by_group.sort_values("negative", ascending=True)
+                        fig_bar = go.Figure(go.Bar(
+                            x=by_group["negative"],
+                            y=by_group["category_group"],
+                            orientation="h",
+                            marker_color="#f43f5e",
+                            text=[
+                                f"{int(n)} of {int(t)} reviews ({p:.0f}%)"
+                                for n, t, p in zip(by_group["negative"], by_group["total"], by_group["pct"])
+                            ],
+                            textposition="outside",
+                            hovertemplate="<b>%{y}</b><br>%{x:.0f} negative reviews<extra></extra>",
+                        ))
+                        fig_bar.update_layout(
+                            xaxis=dict(title="Negative reviews", range=[0, by_group["negative"].max() * 1.7 + 1]),
+                            height=max(320, 50 * len(by_group) + 100),
+                        )
+                        caption_text = (
+                            f"Bars add up to all {total_neg} negative reviews for {selected_model}. "
+                            "The label shows negative reviews out of all reviews in that category."
+                        )
+                else:
                     group_cols = ["model_name", "category_group"] if selected_model == "All Models" else ["category_group"]
-
-                    total_counts = df_heat.groupby(group_cols).size()
-                    neg_df = df_heat[df_heat["sentiment"].str.contains("Negative", na=False)]
-                    neg_counts = neg_df.groupby(group_cols).size().reindex(total_counts.index, fill_value=0)
-
+                    total_counts = df_issue.groupby(group_cols).size()
+                    neg_counts = neg_issue.groupby(group_cols).size().reindex(total_counts.index, fill_value=0)
                     summary = pd.DataFrame({"total": total_counts, "negative": neg_counts}).reset_index()
                     summary["pct_negative"] = (summary["negative"] / summary["total"] * 100).round(1)
 
+                    below_min = 0
                     if selected_model == "All Models":
                         summary["label"] = summary["model_name"] + " — " + summary["category_group"]
+                        below_min = int((summary["total"] < MIN_REVIEWS_FOR_RANKING).sum())
+                        summary = summary[summary["total"] >= MIN_REVIEWS_FOR_RANKING]
                         summary = summary.sort_values("pct_negative", ascending=False).head(10)
                     else:
                         summary["label"] = summary["category_group"]
-                        summary = summary.sort_values("pct_negative", ascending=False)
 
-                    if not summary.empty:
-                        summary = summary.sort_values("pct_negative", ascending=True)  # biggest bar on top
+                    if summary.empty:
+                        st.info("No category has enough reviews to rank yet for this selection.")
+                    else:
+                        summary = summary.sort_values("pct_negative", ascending=True)
                         fig_bar = go.Figure(go.Bar(
                             x=summary["pct_negative"],
                             y=summary["label"],
@@ -1130,30 +1280,43 @@ with tab_dashboard:
                             marker=dict(
                                 color=summary["pct_negative"],
                                 colorscale=[[0, "#0d9488"], [0.5, "#facc15"], [1, "#f43f5e"]],
-                                cmin=0, cmax=100
+                                cmin=0, cmax=100,
                             ),
-                            text=[f"{pct:.0f}% ({int(n)})" for pct, n in zip(summary["pct_negative"], summary["total"])],
-                            textposition="inside",
+                            text=[
+                                f"{p:.0f}% ({int(n)} of {int(t)})"
+                                for p, n, t in zip(summary["pct_negative"], summary["negative"], summary["total"])
+                            ],
+                            textposition="auto",
                             insidetextfont=dict(color="#ffffff"),
-                            hovertemplate="<b>%{y}</b><br>Negative: %{x:.1f}%<extra></extra>"
+                            outsidetextfont=dict(color="#334155"),
+                            hovertemplate="<b>%{y}</b><br>%{x:.1f}% negative<extra></extra>",
                         ))
                         fig_bar.update_layout(
-                            paper_bgcolor="rgba(0,0,0,0)",
-                            plot_bgcolor="rgba(0,0,0,0)",
-                            font=dict(color="#334155"),
-                            margin=dict(t=10, l=10, r=70, b=10),
-                            xaxis=dict(title="% Negative", range=[0, 100]),
-                            height=max(300, 42 * len(summary))
+                            xaxis=dict(title="% negative", range=[0, 100]),
+                            height=max(320, 45 * len(summary) + 100),
                         )
-                        st.plotly_chart(fig_bar, use_container_width=True)
                         if selected_model == "All Models":
-                            st.caption("Top 10 product/category combinations ranked by % negative reviews. Label shows % negative and total review count.")
+                            caption_text = (
+                                f"Top 10 product/category combinations with at least {MIN_REVIEWS_FOR_RANKING} reviews, "
+                                f"ranked by % negative. {below_min} smaller combination(s) aren't ranked here."
+                            )
                         else:
-                            st.caption(f"% negative reviews by category for {selected_model}. Label shows % negative and total review count.")
-                    else:
-                        st.info("No category data available for this selection.")
-                else:
-                    st.info("No category data available for this selection.")
+                            caption_text = f"% negative within each category for {selected_model}."
+
+                if fig_bar is not None:
+                    fig_bar.update_layout(
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
+                        font=dict(color="#334155"),
+                        margin=dict(t=10, l=10, r=70, b=10),
+                    )
+                    st.plotly_chart(fig_bar, use_container_width=True)
+                    st.caption(caption_text)
+                    with st.expander("ℹ️ What does each category mean?"):
+                        for group_name, desc in CATEGORY_GROUP_DESCRIPTIONS.items():
+                            st.markdown(f"**{group_name}**: {desc}")
+        else:
+            st.info("No category data available for this selection.")
 
     with c_right:
         st.subheader("Sentiment Distribution")
@@ -1367,32 +1530,77 @@ with tab_assistant:
             {"role": "assistant", "content": "Hello! I am your Review Intelligence Assistant. Ask me anything like: *'What are the main issues with printer setup?'*"}
         ]
 
-    for msg in st.session_state.chat_history:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-            sources = msg.get("sources")
-            if sources:
-                with st.expander(f"📄 {len(sources)} source review(s) used"):
-                    for src in sources:
-                        st.markdown(
-                            f"<div class='source-chip'><b>{src['model']}</b> "
-                            f"— {src['sentiment']}<br>{src['excerpt']}</div>",
-                            unsafe_allow_html=True
-                        )
+    pending_question = st.session_state.pop("pending_question", None)
 
-    user_query = st.chat_input("Ask a question about printer feedback...")
+    # Messages live in this container, so the input box below always stays underneath them
+    history_box = st.container()
+    with history_box:
+        for msg in st.session_state.chat_history:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+                if msg.get("note"):
+                    st.caption(msg["note"])
+                sources = msg.get("sources")
+                if sources:
+                    with st.expander(f"📄 {len(sources)} source review(s) used"):
+                        for src in sources:
+                            st.markdown(
+                                f"<div class='source-chip'><b>{src['model']}</b> "
+                                f"— {src['sentiment']}<br>{src['excerpt']}</div>",
+                                unsafe_allow_html=True
+                            )
+
+        suggest_slot = st.empty()
+        if len(st.session_state.chat_history) == 1 and not pending_question:
+            with suggest_slot.container():
+                st.markdown("**Try asking:**")
+                sugg_cols = st.columns(2)
+                for i, q in enumerate(SUGGESTED_QUESTIONS):
+                    if sugg_cols[i % 2].button(q, key=f"suggest_{i}", use_container_width=True):
+                        st.session_state.pending_question = q
+                        st.rerun()
+
+    typed_query = st.chat_input("Ask a question about printer feedback...")
+    user_query = typed_query or pending_question
 
     if user_query:
+        suggest_slot.empty()
+
+        reviews_context = filtered_reviews if 'filtered_reviews' in locals() else raw_df
+        scope_label = selected_model if 'selected_model' in locals() else "All Models"
+
+        history_text = build_history_text(st.session_state.chat_history)
+        earlier_questions = [m["content"] for m in st.session_state.chat_history if m["role"] == "user"]
+        previous_question = earlier_questions[-1] if earlier_questions else ""
+
         st.session_state.chat_history.append({"role": "user", "content": user_query})
-        with st.chat_message("user"):
-            st.markdown(user_query)
 
-        with st.chat_message("assistant"):
-            with st.spinner("Analyzing review dataset with AI..."):
-                reviews_context = filtered_reviews if 'filtered_reviews' in locals() else raw_df
-                scope_label = selected_model if 'selected_model' in locals() else "All Models"
+        with history_box:
+            with st.chat_message("user"):
+                st.markdown(user_query)
 
-                answer, matched = answer_review_question(user_query, reviews_context, scope_label)
+            with st.chat_message("assistant"):
+                prompt, matched, aggregate_context = prepare_chat_request(
+                    user_query, reviews_context, scope_label, history_text, previous_question
+                )
+
+                stream = ollama_stream(prompt)
+                with st.spinner("Reading matching reviews..."):
+                    first_chunk = next(stream, None)
+
+                if first_chunk is None:
+                    err = st.session_state.get("last_ollama_error") or "Ollama isn't running or didn't respond."
+                    answer = (
+                        f"⚠️ **{err}**\n\n"
+                        f"Once it's running, ask again. In the meantime, here's what the raw data shows: "
+                        f"{aggregate_context}"
+                    )
+                    st.markdown(answer)
+                else:
+                    def _full_stream():
+                        yield first_chunk
+                        yield from stream
+                    answer = st.write_stream(_full_stream())
 
                 sources = []
                 if not matched.empty:
@@ -1404,7 +1612,12 @@ with tab_assistant:
                             "excerpt": (body[:180] + "…") if len(body) > 180 else body
                         })
 
-                st.markdown(answer)
+                if not matched.empty:
+                    note = f"Based on {len(matched)} matching review(s) out of {len(reviews_context)} in scope ({scope_label})."
+                else:
+                    note = "No reviews matched this question directly, so this answer uses overall totals only."
+                st.caption(note)
+
                 if sources:
                     with st.expander(f"📄 {len(sources)} source review(s) used"):
                         for src in sources:
@@ -1417,7 +1630,8 @@ with tab_assistant:
                 st.session_state.chat_history.append({
                     "role": "assistant",
                     "content": answer,
-                    "sources": sources
+                    "sources": sources,
+                    "note": note
                 })
 
 # -------------------------------------------------------------------
@@ -1494,19 +1708,39 @@ if IS_ADMIN and tab_admin is not None:
             add_submitted = st.form_submit_button("Add Product")
 
             if add_submitted:
-                if not new_model_name.strip() or not new_url.strip():
+                clean_name = new_model_name.strip()
+                clean_url = new_url.strip()
+                if not clean_name or not clean_url:
                     st.error("Both model name and URL are required.")
                 else:
                     products.setdefault(new_source, [])
-                    if any(p["model_name"] == new_model_name.strip() for p in products[new_source]):
-                        st.error(f"A {new_source} product named '{new_model_name}' already exists.")
+                    name_clash = next(
+                        (p for p in products[new_source]
+                         if normalize_name(p["model_name"]) == normalize_name(clean_name)), None
+                    )
+                    url_clash = next(
+                        (p for p in products[new_source]
+                         if normalize_url(p["url"]) == normalize_url(clean_url)), None
+                    )
+
+                    if name_clash:
+                        st.error(f"'{name_clash['model_name']}' is already in {new_source}. Pick it in the dropdown above to scrape it.")
+                    elif url_clash:
+                        st.error(f"That page is already added as '{url_clash['model_name']}'.")
                     else:
-                        products[new_source].append({
-                            "model_name": new_model_name.strip(),
-                            "url": new_url.strip()
-                        })
+                        # Reuse the exact spelling if this device already exists on the other site or in the review data
+                        other_source = "hp" if new_source == "amazon" else "amazon"
+                        known_names = [p["model_name"] for p in products.get(other_source, [])]
+                        if not raw_df.empty and "model_name" in raw_df.columns:
+                            known_names += raw_df["model_name"].dropna().astype(str).unique().tolist()
+                        final_name = next(
+                            (n for n in known_names if normalize_name(n) == normalize_name(clean_name)),
+                            clean_name
+                        )
+
+                        products[new_source].append({"model_name": final_name, "url": clean_url})
                         save_scraper_products(products)
-                        st.success(f"Added '{new_model_name}' to {new_source}. Select it above to scrape it.")
+                        st.success(f"Added '{final_name}' to {new_source}. Select it above to scrape it.")
                         st.rerun()
 
         with st.expander("📋 Current products"):
@@ -1515,6 +1749,69 @@ if IS_ADMIN and tab_admin is not None:
                 for p in products.get(source_key, []):
                     st.markdown(f"- {p['model_name']}")
                     st.caption(p['url'])
+
+                st.markdown("---")
+        st.markdown("#### 🗑️ Remove a Product")
+        st.caption(
+            "Takes the device out of products.json so it no longer appears in the scrape dropdowns. "
+            "Reviews already saved in the dashboard stay unless you tick the second box."
+        )
+
+        flash = st.session_state.pop("remove_product_msg", None)
+        if flash:
+            st.success(flash)
+
+        remove_nonce = st.session_state.get("remove_product_nonce", 0)
+        remove_options = [(sk, p["model_name"]) for sk in ("amazon", "hp") for p in products.get(sk, [])]
+
+        if not remove_options:
+            st.info("No products to remove.")
+        else:
+            option_labels = [
+                f"{name}  ·  {'Amazon' if sk == 'amazon' else 'HP.com'}" for sk, name in remove_options
+            ]
+            chosen_label = st.selectbox(
+                "Product to remove", option_labels, key=f"remove_product_choice_{remove_nonce}"
+            )
+            chosen_source, chosen_name = remove_options[option_labels.index(chosen_label)]
+
+            # Saved reviews for this model on this source only
+            review_ids = []
+            if not raw_df.empty and {"model_name", "source", "id"} <= set(raw_df.columns):
+                source_text = "amazon" if chosen_source == "amazon" else "hp"
+                same_model = raw_df["model_name"].astype(str).str.strip() == chosen_name
+                same_source = raw_df["source"].astype(str).str.lower().str.contains(source_text, na=False)
+                review_ids = raw_df[same_model & same_source]["id"].tolist()
+
+            also_delete_reviews = st.checkbox(
+                f"Also delete its {len(review_ids)} saved review(s) from the dashboard",
+                key=f"remove_product_reviews_{remove_nonce}",
+                disabled=not review_ids,
+            )
+            confirm_remove = st.checkbox(
+                "I understand this can't be undone",
+                key=f"remove_product_confirm_{remove_nonce}",
+            )
+
+            if st.button("🗑️ Remove product", disabled=not confirm_remove, key=f"remove_product_btn_{remove_nonce}"):
+                products[chosen_source] = [p for p in products[chosen_source] if p["model_name"] != chosen_name]
+                save_scraper_products(products)
+
+                deleted, failed = 0, 0
+                if also_delete_reviews:
+                    with st.spinner(f"Deleting {len(review_ids)} review(s)..."):
+                        for rid in review_ids:
+                            ok, _msg = admin_delete_review(int(rid))
+                            deleted += 1 if ok else 0
+                            failed += 0 if ok else 1
+                    st.cache_data.clear()
+
+                message = f"Removed '{chosen_name}' from the {'Amazon' if chosen_source == 'amazon' else 'HP.com'} list."
+                if also_delete_reviews:
+                    message += f" Deleted {deleted} review(s)" + (f", {failed} failed." if failed else ".")
+                st.session_state.remove_product_msg = message
+                st.session_state.remove_product_nonce = remove_nonce + 1
+                st.rerun()
 
         st.markdown("---")
         with st.expander("Other / manual scripts"):
